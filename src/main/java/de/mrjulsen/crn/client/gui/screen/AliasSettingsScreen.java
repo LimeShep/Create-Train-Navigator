@@ -19,6 +19,7 @@ import de.mrjulsen.crn.client.gui.IForegroundRendering;
 import de.mrjulsen.crn.client.gui.ITickableWidget;
 import de.mrjulsen.crn.client.gui.widgets.AliasEntryWidget;
 import de.mrjulsen.crn.client.gui.widgets.NewTextEntryWidget;
+import de.mrjulsen.crn.data.AliasName;
 import de.mrjulsen.crn.data.GlobalSettingsManager;
 import de.mrjulsen.crn.data.TrainStationAlias;
 import de.mrjulsen.crn.util.GuiUtils;
@@ -102,7 +103,9 @@ public class AliasSettingsScreen extends Screen implements IForegroundRendering 
                 newAliasWidget = new NewTextEntryWidget(instance, guiLeft + AREA_X + 10, guiTop, () -> {    
                     removeWidget(newAliasWidget);        
                     newAliasWidget = null;
-                }, () -> refreshEntries(), () -> (int)getScrollOffset(1));
+                }, () -> refreshEntries(), () -> (int)getScrollOffset(1), value -> {
+                    GlobalSettingsManager.getInstance().getSettingsData().registerAlias(new TrainStationAlias(AliasName.of(value)), () -> refreshEntries());
+                });
                 scroll.chase(getScrollMax(), 0.7f, Chaser.EXP);
             }
         });
