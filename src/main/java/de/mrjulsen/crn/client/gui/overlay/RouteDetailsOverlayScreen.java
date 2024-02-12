@@ -3,6 +3,8 @@ package de.mrjulsen.crn.client.gui.overlay;
 import java.util.Collection;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.simibubi.create.content.trains.station.NoShadowFontWrapper;
@@ -15,6 +17,7 @@ import de.mrjulsen.crn.ModMain;
 import de.mrjulsen.crn.client.ClientWrapper;
 import de.mrjulsen.crn.client.gui.ModGuiIcons;
 import de.mrjulsen.crn.client.gui.screen.OverlayPosition;
+import de.mrjulsen.crn.client.gui.widgets.NavigatorToast;
 import de.mrjulsen.crn.client.input.ModKeys;
 import de.mrjulsen.crn.config.ModClientConfig;
 import de.mrjulsen.crn.data.SimpleRoute;
@@ -22,13 +25,16 @@ import de.mrjulsen.crn.data.SimpleTrainConnection;
 import de.mrjulsen.crn.item.ModItems;
 import de.mrjulsen.crn.data.SimpleRoute.StationEntry;
 import de.mrjulsen.crn.data.SimpleRoute.StationTag;
-import de.mrjulsen.crn.data.SimpleRoute.TaggedStationEntry;
+import de.mrjulsen.crn.event.listeners.IJourneyListenerClient;
 import de.mrjulsen.crn.event.listeners.JourneyListener;
+import de.mrjulsen.crn.event.listeners.JourneyListenerManager;
 import de.mrjulsen.crn.event.listeners.JourneyListener.AnnounceNextStopData;
 import de.mrjulsen.crn.event.listeners.JourneyListener.ContinueData;
 import de.mrjulsen.crn.event.listeners.JourneyListener.FinishJourneyData;
 import de.mrjulsen.crn.event.listeners.JourneyListener.JourneyBeginEvent;
+import de.mrjulsen.crn.event.listeners.JourneyListener.NotificationData;
 import de.mrjulsen.crn.event.listeners.JourneyListener.ReachNextStopData;
+import de.mrjulsen.crn.event.listeners.JourneyListener.State;
 import de.mrjulsen.crn.network.InstanceManager;
 import de.mrjulsen.crn.network.NetworkManager;
 import de.mrjulsen.crn.network.packets.cts.NextConnectionsRequestPacket;
@@ -54,7 +60,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.level.Level;
 import net.minecraftforge.client.gui.ForgeIngameGui;
 
-public class RouteDetailsOverlayScreen implements HudOverlay {
+public class RouteDetailsOverlayScreen implements HudOverlay, IJourneyListenerClient {
 
     public static final int ID = 1;
 
@@ -95,7 +101,7 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
 
     private final Font shadowlessFont;
 
-    private Component slidingText;
+    private Component slidingText =Utils.emptyText();
     private float slidingTextOffset = 0;
     private int slidingTextWidth = 0;
     
@@ -120,27 +126,56 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
     private static final String keyOptionsText = "gui.createrailwaysnavigator.route_overview.options";
     private static final String keyKeybindOptions = "key.createrailwaysnavigator.route_overlay_options";
 
-    private final JourneyListener listener;
+    private final UUID listenerId;
+    private JourneyListener listener;
+    private final UUID clientId = UUID.randomUUID();
 
 
 
     @SuppressWarnings("resource")
-    public RouteDetailsOverlayScreen(Level level, int lastRefreshedTime, SimpleRoute route) {
+    public RouteDetailsOverlayScreen(Level level, SimpleRoute route) {
         this.level = level;
         this.shadowlessFont = new NoShadowFontWrapper(Minecraft.getInstance().font);
+        this.listenerId = route.getListenerId();
 
-        this.listener = JourneyListener.listenTo(route)
-            .onNarratorAnnounce(this::narratorAnnouncement)
-            .onAnnounceNextStop(this::announceNextStop)
-            .onContinueWithJourneyAfterStop(this::nextStop)
-            .onFinishJourney(this::finishJourney)
-            .onReachNextStop(this::reachNextStop)
-            .onJourneyBegin(this::journeyBegin)
-            .start();
+        getListener()
+            .registerOnNarratorAnnounce(this, this::narratorAnnouncement)
+            .registerOnAnnounceNextStop(this, this::announceNextStop)
+            .registerOnContinueWithJourneyAfterStop(this, this::nextStop)
+            .registerOnFinishJourney(this, this::finishJourney)
+            .registerOnReachNextStop(this, this::reachNextStop)
+            .registerOnJourneyBegin(this, this::journeyBegin)
+            .registerOnNotification(this, this::notificationReceive)
+        ;
+
+        setSlidingText(getListener().getLastInfoText());
+        if (getListener().getCurrentState() == State.BEFORE_JOURNEY && getListener().getLastNotification() != null) {
+            notificationReceive(getListener().getLastNotification());
+        }
+        setPageJourneyStart();
     }
 
     private float getUIScale() {
         return (float)ModClientConfig.OVERLAY_SCALE.get().doubleValue();
+    }
+
+    public JourneyListener getListener() {
+        return listener == null ? listener = JourneyListenerManager.get(listenerId, this) : listener;
+    }
+
+    public UUID getListenerId() {
+        return listenerId;
+    }
+
+    @Override
+    public UUID getJourneyListenerClientId() {
+        return clientId;
+    }
+
+    @Override
+    public void onClose() {
+        getListener().unregister(this);
+        JourneyListenerManager.removeClientListenerForAll(this);
     }
 
 
@@ -148,7 +183,7 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
     public void tick() {
 
         if (ModKeys.keyRouteOverlayOptions.isDown() && Minecraft.getInstance().player.getInventory().hasAnyOf(Set.of(ModItems.NAVIGATOR.get()))) {
-            ClientWrapper.showRouteOverlaySettingsGui();
+            ClientWrapper.showRouteOverlaySettingsGui(this);
         }
 
         xPos.tickChaser();
@@ -163,7 +198,7 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
         }
         
         // train info while traveling
-        if (listener.getCurrentState() == JourneyListener.State.WHILE_TRAVELING) {
+        if (getListener() != null && getListener().getCurrentState() == JourneyListener.State.WHILE_TRAVELING) {
             trainDataSubPageTime++;
             if ((slidingTextWidth <= SLIDING_TEXT_AREA_WIDTH && trainDataSubPageTime > TIME_PER_TRAIN_DATA_SUBPAGE) || slidingTextOffset < -(slidingTextWidth / 2)) {
                 setTrainDataSubPage(false);
@@ -185,9 +220,6 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
             default:
                 break; 
         }
-
-        // refresh data loop (core)
-        listener.tick();
     }
 
     //#region FUNCTIONS    
@@ -235,8 +267,12 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
 
     //#region ACTIONS
 
+    private void notificationReceive(NotificationData data) {
+        Minecraft.getInstance().getToasts().addToast(NavigatorToast.multiline(data.title(), data.text()));   
+    }
+
     private void journeyBegin(JourneyBeginEvent data) {
-        setSlidingText(data.infoText());        
+        setSlidingText(data.infoText());
         setPageJourneyStart();
     }
 
@@ -290,12 +326,12 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
     private void setPageTransfer() {
         fadeOut(() -> {
             currentPage = Page.TRANSFER;  
-            Optional<TaggedStationEntry> station = listener.nextStation();          
+            Optional<StationEntry> station = getListener().nextStation();          
             if (station.isPresent()) {
                 this.messageLabel = MultiLineLabel.create(shadowlessFont, new TranslatableComponent(keyTransfer,
-                    station.get().train().trainName(),
-                    station.get().train().scheduleTitle(),
-                    station.get().station().getInfo().platform()
+                    station.get().getTrain().trainName(),
+                    station.get().getTrain().scheduleTitle(),
+                    station.get().getInfo().platform()
                 ), SLIDING_TEXT_AREA_WIDTH - (15 + ModGuiIcons.ICON_SIZE));
             }
             fadeIn(null);
@@ -305,9 +341,9 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
     private void setPageJourneyInterrupted() {
         fadeOut(() -> {
             currentPage = Page.CONNECTION_MISSED;
-            Optional<TaggedStationEntry> station = listener.previousSation();
+            Optional<StationEntry> station = getListener().previousSation();
             if (station.isPresent()) {
-                this.messageLabel = MultiLineLabel.create(shadowlessFont, new TranslatableComponent(keyConnectionMissedPageText, station.get().station().getStationName()), SLIDING_TEXT_AREA_WIDTH - 10);
+                this.messageLabel = MultiLineLabel.create(shadowlessFont, new TranslatableComponent(keyConnectionMissedPageText, station.get().getStationName()), SLIDING_TEXT_AREA_WIDTH - 10);
             }
             fadeIn(null);
         });
@@ -316,9 +352,9 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
     private void setPageJourneyCompleted() {
         fadeOut(() -> {
             currentPage = Page.JOURNEY_END;
-            Optional<TaggedStationEntry> station = listener.previousSation();
+            Optional<StationEntry> station = getListener().previousSation();
             if (station.isPresent()) {
-                this.messageLabel = MultiLineLabel.create(shadowlessFont, new TranslatableComponent(keyAfterJourney, station.get().station().getStationName()), SLIDING_TEXT_AREA_WIDTH - 10);
+                this.messageLabel = MultiLineLabel.create(shadowlessFont, new TranslatableComponent(keyAfterJourney, station.get().getStationName()), SLIDING_TEXT_AREA_WIDTH - 10);
             }
             fadeIn(null);
         });
@@ -337,7 +373,7 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
                 });
             }
         });
-        NetworkManager.sendToServer(new NextConnectionsRequestPacket(id, listener.currentStation().train().trainId(), listener.currentStation().station().getStationName(), listener.currentStation().station().getTicks()));
+        NetworkManager.sendToServer(new NextConnectionsRequestPacket(id, getListener().currentStation().getTrain().trainId(), getListener().currentStation().getStationName(), getListener().currentStation().getTicks()));
     }
 
     private void setNextConnectionsSubPage() {
@@ -366,8 +402,8 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
             default:
             case 0:
                 setSlidingText(new TranslatableComponent(keyTrainDetails,
-                    listener.currentStation().train().trainName(),
-                    listener.currentStation().train().scheduleTitle()
+                    getListener().currentStation().getTrain().trainName(),
+                    getListener().currentStation().getTrain().scheduleTitle()
                 ));
                 trainDataSubPageTime = 0;
                 break;
@@ -378,7 +414,7 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
                     ));
                     trainDataSubPageTime = 0;
                 });
-                NetworkManager.sendToServer(new TrainDataRequestPacket(id, listener.currentStation().train().trainId()));
+                NetworkManager.sendToServer(new TrainDataRequestPacket(id, getListener().currentStation().getTrain().trainId()));
                 break;
         }
     }
@@ -408,7 +444,7 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
 
         poseStack.scale(getUIScale(), getUIScale(), getUIScale());
         RenderSystem.setShaderTexture(0, GUI);
-        GuiComponent.blit(poseStack, x, y, 0, listener.getCurrentState().important() ? 138 : 0, GUI_WIDTH, GUI_HEIGHT, 256, 256);
+        GuiComponent.blit(poseStack, x, y, 0, getListener().getCurrentState().important() ? 138 : 0, GUI_WIDTH, GUI_HEIGHT, 256, 256);
         
         GuiComponent.drawString(poseStack, shadowlessFont, title, x + 6, y + 4, 0x4F4F4F);
         GuiComponent.drawString(poseStack, shadowlessFont, Utils.translate(keyOptionsText, new KeybindComponent(keyKeybindOptions).withStyle(ChatFormatting.BOLD)), x + 6, y + GUI_HEIGHT - 2 - shadowlessFont.lineHeight, 0x4F4F4F);
@@ -443,7 +479,7 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
                 case ROUTE_OVERVIEW:
                 default:
                     final int[] yOffset = new int[] { y + 40 - 1 };
-                    for (int i = listener.getIndex(); i < Math.min(listener.getIndex() + MAX_STATION_PER_PAGE, listener.getStationCount()); i++) {
+                    for (int i = getListener().getIndex(); i < Math.min(getListener().getIndex() + MAX_STATION_PER_PAGE, getListener().getListeningRoute().getStationCount(true)); i++) {
                         final int k = i;
                         yOffset[0] += renderRouteOverview(poseStack, k, x, yOffset[0], alpha, fontAlpha);
                     }                    
@@ -479,21 +515,21 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
         RenderSystem.defaultBlendFunc();
         RenderSystem.enableDepthTest();
 
-        Optional<TaggedStationEntry> stationOptional = listener.getEntryAt(index);
-        Optional<TaggedStationEntry> lastStation = index > listener.getIndex() ? listener.getEntryAt(index - 1) : Optional.empty();
-        Optional<TaggedStationEntry> nextStation = listener.getEntryAt(index + 1);
+        Optional<StationEntry> stationOptional = getListener().getEntryAt(index);
+        Optional<StationEntry> lastStation = index > getListener().getIndex() ? getListener().getEntryAt(index - 1) : Optional.empty();
+        Optional<StationEntry> nextStation = getListener().getEntryAt(index + 1);
 
         if (!stationOptional.isPresent()) {
             return y;
         }
-        TaggedStationEntry station = stationOptional.get();
+        StationEntry station = stationOptional.get();
 
         boolean reachable = station.reachable();
 
         // Icon
         int dY = index <= 0 ? 0 : ROUTE_LINE_HEIGHT;
         int transferY = ROUTE_LINE_HEIGHT * 3;
-        switch (station.tag()) {
+        switch (station.getTag()) {
             case PART_START:
                 dY = ROUTE_LINE_HEIGHT * 2;
                 break;
@@ -504,35 +540,35 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
                 break;
         }        
         GuiComponent.blit(poseStack, x + 75, y, 226, dY, 7, ROUTE_LINE_HEIGHT, 256, 256);
-        if (index >= MAX_STATION_PER_PAGE - 1 && station.tag() != StationTag.END) {            
+        if (index >= MAX_STATION_PER_PAGE - 1 && station.getTag() != StationTag.END) {            
             GuiComponent.blit(poseStack, x + 75, y + ROUTE_LINE_HEIGHT, 226, ROUTE_LINE_HEIGHT, 7, ROUTE_LINE_HEIGHT, 256, 256);
         }
 
         // time display
-        long timeDiff = station.station().getCurrentRefreshTime() + station.station().getCurrentTicks() - station.station().getRefreshTime() - station.station().getTicks();
-        GuiComponent.drawString(poseStack, shadowlessFont, Utils.text(TimeUtils.parseTime((int)(station.station().getScheduleTime() + Constants.TIME_SHIFT), TimeFormat.HOURS_24)).withStyle(reachable ? ChatFormatting.RESET : ChatFormatting.STRIKETHROUGH), x + 10, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, reachable ? (index <= listener.getIndex() ? 0xFFFFFF | fontAlpha : 0xDBDBDB | fontAlpha) : DELAYED | fontAlpha);
+        long timeDiff = station.getDifferenceTime();
+        GuiComponent.drawString(poseStack, shadowlessFont, Utils.text(TimeUtils.parseTime((int)(station.getScheduleTime() + Constants.TIME_SHIFT), TimeFormat.HOURS_24)).withStyle(reachable ? ChatFormatting.RESET : ChatFormatting.STRIKETHROUGH), x + 10, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, reachable ? (index <= getListener().getIndex() ? 0xFFFFFF | fontAlpha : 0xDBDBDB | fontAlpha) : DELAYED | fontAlpha);
         
-        if (station.station().getEstimatedTimeWithThreshold() > 0 && reachable && (!lastStation.isPresent() || lastStation.get().station().getEstimatedTime() < station.station().getEstimatedTime()) && (station.train().trainId().equals(station.train().trainId()) || station.station().getEstimatedTime() + ModClientConfig.TRANSFER_TIME.get() + ModClientConfig.EARLY_ARRIVAL_THRESHOLD.get() > station.station().getScheduleTime())) {
-            GuiComponent.drawString(poseStack, shadowlessFont, Utils.text(TimeUtils.parseTime((int)(station.station().getEstimatedTimeWithThreshold() + Constants.TIME_SHIFT), TimeFormat.HOURS_24)).withStyle(reachable ? ChatFormatting.RESET : ChatFormatting.STRIKETHROUGH), x + 40, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, timeDiff < ModClientConfig.DEVIATION_THRESHOLD.get() && reachable ? ON_TIME | fontAlpha : DELAYED | fontAlpha);
+        if (station.getEstimatedTimeWithThreshold() > 0 && reachable && station.renderRealtime() && (!lastStation.isPresent() || lastStation.get().getEstimatedTime() < station.getEstimatedTime()) && (station.getTrain().trainId().equals(station.getTrain().trainId()))) {
+            GuiComponent.drawString(poseStack, shadowlessFont, Utils.text(TimeUtils.parseTime((int)(station.getEstimatedTimeWithThreshold() + Constants.TIME_SHIFT), TimeFormat.HOURS_24)).withStyle(reachable ? ChatFormatting.RESET : ChatFormatting.STRIKETHROUGH), x + 40, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, timeDiff < ModClientConfig.DEVIATION_THRESHOLD.get() && reachable ? ON_TIME | fontAlpha : DELAYED | fontAlpha);
         }
 
         // station name display
-        Component platformText = Utils.text(station.station().getInfo().platform());
+        Component platformText = Utils.text(station.getInfo().platform());
         int platformTextWidth = shadowlessFont.width(platformText);
 
         final int maxStationNameWidth = SLIDING_TEXT_AREA_WIDTH - platformTextWidth - 105;
-        MutableComponent stationText = Utils.text(station.station().getStationName());
-        if (index == listener.getIndex()) stationText = stationText.withStyle(ChatFormatting.BOLD);
+        MutableComponent stationText = Utils.text(station.getStationName());
+        if (index == getListener().getIndex()) stationText = stationText.withStyle(ChatFormatting.BOLD);
         if (!reachable) stationText = stationText.withStyle(ChatFormatting.STRIKETHROUGH);
         if (shadowlessFont.width(stationText) > maxStationNameWidth) {
             stationText = Utils.text(shadowlessFont.substrByWidth(stationText, maxStationNameWidth).getString()).append(Utils.text("...")).withStyle(stationText.getStyle());
         }
 
-        GuiComponent.drawString(poseStack, shadowlessFont, stationText, x + 90, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, reachable ? (index <= 0 ? 0xFFFFFF | fontAlpha : 0xDBDBDB | fontAlpha) : DELAYED | fontAlpha);
-        GuiComponent.drawString(poseStack, shadowlessFont, platformText, x + SLIDING_TEXT_AREA_WIDTH - platformTextWidth, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, reachable ? (index <= 0 ? 0xFFFFFF | fontAlpha : 0xDBDBDB | fontAlpha) : DELAYED | fontAlpha);
+        GuiComponent.drawString(poseStack, shadowlessFont, stationText, x + 90, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, reachable ? (index <= getListener().getIndex() ? 0xFFFFFF | fontAlpha : 0xDBDBDB | fontAlpha) : DELAYED | fontAlpha);
+        GuiComponent.drawString(poseStack, shadowlessFont, platformText, x + SLIDING_TEXT_AREA_WIDTH - platformTextWidth, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, reachable && !station.stationInfoChanged() ? (index <= getListener().getIndex() ? 0xFFFFFF | fontAlpha : 0xDBDBDB | fontAlpha) : DELAYED | fontAlpha);
         
         // render transfer
-        if (station.tag() == StationTag.PART_END) {
+        if (station.getTag() == StationTag.PART_END) {
             y += ROUTE_LINE_HEIGHT;
             RenderSystem.setShaderTexture(0, GUI);
             GuiComponent.blit(poseStack, x + 75, y, 226, transferY, 7, ROUTE_LINE_HEIGHT, 256, 256);
@@ -545,7 +581,7 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
                     GuiComponent.drawString(poseStack, shadowlessFont, Utils.translate(keyConnectionEndangered).withStyle(ChatFormatting.BOLD), x + 90, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, COLOR_WARN | fontAlpha);
                 }
             } else {
-                GuiComponent.drawString(poseStack, shadowlessFont, Utils.text(TimeUtils.parseDurationShort((int)(listener.getTransferTime(index)))).withStyle(ChatFormatting.ITALIC), x + 10, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, 0xDBDBDB | fontAlpha);
+                GuiComponent.drawString(poseStack, shadowlessFont, Utils.text(TimeUtils.parseDurationShort((int)(getListener().getTransferTime(index)))).withStyle(ChatFormatting.ITALIC), x + 10, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, 0xDBDBDB | fontAlpha);
                 GuiComponent.drawString(poseStack, shadowlessFont, Utils.translate(keyScheduleTransfer).withStyle(ChatFormatting.ITALIC), x + 90, y + ROUTE_LINE_HEIGHT - 2 - shadowlessFont.lineHeight / 2, 0xDBDBDB | fontAlpha);
             }
                     
@@ -581,19 +617,19 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
     }
 
     public void renderPageJourneyStart(PoseStack poseStack, int x, int y, float alphaPercentage, int fontAlpha) {
-        y += 3 + renderRouteOverview(poseStack, listener.getIndex(), x, y - 3, alphaPercentage, fontAlpha);
+        y += 3 + renderRouteOverview(poseStack, getListener().getIndex(), x, y - 3, alphaPercentage, fontAlpha);
         GuiComponent.fill(poseStack, x + 3, y, x + 3 + SLIDING_TEXT_AREA_WIDTH, y + 1, 0xDBDBDB | fontAlpha);
         
         // Title
         ModGuiIcons.TIME.render(poseStack, x + 10, y + 3);
-        long time = listener.currentStation().station().getEstimatedTimeWithThreshold() - level.getDayTime();
+        long time = getListener().currentStation().getEstimatedTimeWithThreshold() - level.getDayTime();
         GuiComponent.drawString(poseStack, shadowlessFont, Utils.translate(keyDepartureIn).append(" ").append(time > 0 ? Utils.text(TimeUtils.parseTime((int)(time % 24000), TimeFormat.HOURS_24)) : Utils.translate(keyTimeNow)).withStyle(ChatFormatting.BOLD), x + 15 + ModGuiIcons.ICON_SIZE, y + 3 + ModGuiIcons.ICON_SIZE / 2 - shadowlessFont.lineHeight / 2, 0xFFFFFF | fontAlpha);
         y += 5 + ModGuiIcons.ICON_SIZE;
         
         // Details
         final int detailsLineHeight = 12;
-        //StationEntry station = taggedRoute[0].station();
-        StationEntry endStation = listener.lastStation().station();
+        //StationEntry station = taggedRoute[0];
+        StationEntry endStation = getListener().lastStation();
 
         Component platformText = Utils.text(endStation.getInfo().platform());
         int platformTextWidth = shadowlessFont.width(platformText);
@@ -605,24 +641,24 @@ public class RouteDetailsOverlayScreen implements HudOverlay {
 
         ModGuiIcons.TARGET.render(poseStack, x + 10, y + shadowlessFont.lineHeight / 2 - ModGuiIcons.ICON_SIZE / 2);
         GuiComponent.drawString(poseStack, shadowlessFont, stationText, x + 15 + ModGuiIcons.ICON_SIZE, y, 0xDBDBDB | fontAlpha);
-        GuiComponent.drawString(poseStack, shadowlessFont, platformText, x + SLIDING_TEXT_AREA_WIDTH - platformTextWidth, y, 0xDBDBDB | fontAlpha);
+        GuiComponent.drawString(poseStack, shadowlessFont, platformText, x + SLIDING_TEXT_AREA_WIDTH - platformTextWidth, y, endStation.stationInfoChanged() ? DELAYED | fontAlpha : 0xDBDBDB | fontAlpha);
         ModGuiIcons.INFO.render(poseStack, x + 10, y + detailsLineHeight + shadowlessFont.lineHeight / 2 - ModGuiIcons.ICON_SIZE / 2);
         GuiComponent.drawString(poseStack, shadowlessFont, Utils.text(String.format("%s %s | %s",
-            listener.getTransferCount(),
+            getListener().getListeningRoute().getTransferCount(),
             Utils.translate(keyTransferCount).getString(),
-            TimeUtils.parseDurationShort(listener.getTotalDuration())
+            TimeUtils.parseDurationShort(getListener().getListeningRoute().getTotalDuration())
         )), x + 15 + ModGuiIcons.ICON_SIZE, y + detailsLineHeight, 0xDBDBDB | fontAlpha);
     }
 
     public void renderPageTransfer(PoseStack poseStack, int x, int y, float alphaPercentage, int fontAlpha, StationEntry station) {
-        y += 3 + renderRouteOverview(poseStack, listener.getIndex(), x, y - 3, alphaPercentage, fontAlpha);
+        y += 3 + renderRouteOverview(poseStack, getListener().getIndex(), x, y - 3, alphaPercentage, fontAlpha);
         GuiComponent.fill(poseStack, x + 3, y, x + 3 + SLIDING_TEXT_AREA_WIDTH, y + 1, 0xDBDBDB | fontAlpha);
         
         // Title
         ModGuiIcons.WALK.render(poseStack, x + 10, y + 3);
         
-        //Optional<TaggedStationEntry> nextStation = listener.nextStation();
-        long transferTime = listener.getTransferTime(listener.getIndex());
+        //Optional<StationEntry> nextStation = getListener().nextStation();
+        long transferTime = getListener().getTransferTime(getListener().getIndex());
         GuiComponent.drawString(poseStack, shadowlessFont, Utils.translate(keyScheduleTransfer).append(" ").append(Utils.text(TimeUtils.parseDurationShort((int)transferTime))).withStyle(ChatFormatting.BOLD), x + 15 + ModGuiIcons.ICON_SIZE, y + 3 + ModGuiIcons.ICON_SIZE / 2 - shadowlessFont.lineHeight / 2, 0xFFFFFF | fontAlpha);
         y += 5 + ModGuiIcons.ICON_SIZE;
         
